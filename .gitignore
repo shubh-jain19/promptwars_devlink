@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local PostgreSQL portable instance
+.postgres/
+pgdata/
+
+# Environment & uploads
+.env
+backend/.env
+backend/uploads/
+backend/ai_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+.vite/

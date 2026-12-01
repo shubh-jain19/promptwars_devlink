@@ -1,0 +1,18 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+body {
+  font-family: "Inter", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
+}
+
+.leaflet-container {
+  font-family: inherit;
+  z-index: 1;
+}
+
+/* Low bandwidth compact mode strips animations and heavy shadows */
+.low-bandwidth * {
+  transition: none !important;
+  animation: none !important;
+  box-shadow: none !important;
+}
