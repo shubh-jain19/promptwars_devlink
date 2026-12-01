@@ -1,15 +1,19 @@
 import os
+import time
 import uuid
 import hashlib
+from collections import defaultdict, deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
 from flask import Flask, request, jsonify, send_from_directory, g
 from flask_cors import CORS
-from sqlalchemy import func, desc
-from werkzeug.utils import secure_filename
+from sqlalchemy import func, desc, case
+from werkzeug.exceptions import HTTPException
 
 from config import Config
-from database import SessionLocal, init_db
+from database import SessionLocal, init_db, engine
 from models import (
     Department,
     User,
@@ -30,10 +34,22 @@ from auth import (
     require_auth,
     log_audit,
 )
+from validators import (
+    SUPPORTED_LANGUAGES,
+    ValidationError,
+    require_str,
+    optional_str,
+    parse_int,
+    validate_email,
+    validate_phone,
+    validate_coordinates,
+    validate_upload_content,
+    safe_resolve_child,
+)
 from ai.classifier import classifier_service, CATEGORIES
 from ai.semantic import encode_text, find_similar_complaints
 from ai.clustering import discover_clusters_from_complaints
-from ai.predictor import recurrence_predictor
+from ai.predictor import recurrence_predictor, ensure_utc
 from ai.vision import analyze_uploaded_image
 from ai.sentiment import analyze_feedback_sentiment
 from ai.innovation import (
@@ -47,30 +63,136 @@ from sla_engine import run_sla_escalation_check
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = Config.MAX_CONTENT_LENGTH
-CORS(app, resources={r"/api/*": {"origins": Config.CORS_ORIGINS}})
+app.config["TESTING"] = Config.TESTING
+CORS(
+    app,
+    resources={
+        r"/api/*": {
+            "origins": Config.CORS_ORIGINS,
+            "methods": ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+            "allow_headers": ["Content-Type", "Authorization"],
+        }
+    },
+)
+
+Path(Config.UPLOAD_DIR).mkdir(parents=True, exist_ok=True)
+Path(Config.AI_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+
+_CLOSED_STATUSES = ("Resolved", "Verified Closed")
+_ALLOWED_COMPLAINT_STATUSES = {"Submitted", "Assigned", "In Progress", "Resolved", "Escalated"}
+_ACTION_TRANSITIONS = {
+    "Proposed": {"Approved", "Rejected"},
+    "Approved": {"In Progress", "Completed"},
+    "In Progress": {"Completed"},
+    "Completed": set(),
+    "Rejected": set(),
+}
+
+# Lightweight in-memory failed login throttling (per IP + email over 5 min window)
+_LOGIN_FAILURES: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+_LOGIN_WINDOW_SEC = 300.0
+_LOGIN_MAX_FAILURES = 15
+
+
+@contextmanager
+def _db_session():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def _is_login_throttled(ip: str, email: str) -> bool:
+    if app.config.get("TESTING"):
+        return False
+    now_ts = time.monotonic()
+    q = _LOGIN_FAILURES[(ip, email)]
+    while q and now_ts - q[0] > _LOGIN_WINDOW_SEC:
+        q.popleft()
+    return len(q) >= _LOGIN_MAX_FAILURES
+
+
+def _record_login_failure(ip: str, email: str) -> None:
+    if app.config.get("TESTING"):
+        return
+    now_ts = time.monotonic()
+    q = _LOGIN_FAILURES[(ip, email)]
+    q.append(now_ts)
+    while q and now_ts - q[0] > _LOGIN_WINDOW_SEC:
+        q.popleft()
+
+
+def _clear_login_failures(ip: str, email: str) -> None:
+    _LOGIN_FAILURES.pop((ip, email), None)
+
+
+@app.after_request
+def apply_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(self), microphone=(self)")
+    if request.path.startswith("/api/auth/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+@app.errorhandler(ValidationError)
+def handle_validation_error(err: ValidationError):
+    return jsonify({"error": err.message}), err.status_code
 
 
 @app.errorhandler(413)
 def payload_too_large(_err):
     return jsonify({"error": "Uploaded file exceeds 10 MB limit"}), 413
 
-Path(Config.UPLOAD_DIR).mkdir(parents=True, exist_ok=True)
-Path(Config.AI_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+
+@app.errorhandler(404)
+def handle_not_found(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Endpoint or resource not found"}), 404
+    return err
 
 
-def _allowed_file(filename: str) -> bool:
-    return "." in filename and filename.rsplit(".", 1)[1].lower() in Config.ALLOWED_EXTENSIONS
+@app.errorhandler(405)
+def handle_method_not_allowed(err):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Method not allowed"}), 405
+    return err
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(err):
+    if isinstance(err, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": err.description}), err.code
+        return err
+    app.logger.exception("Unhandled server exception")
+    return jsonify({"error": "Internal server error"}), 500
+
+
+def _json_body() -> dict:
+    body = request.get_json(silent=True)
+    if body is None:
+        return {}
+    if not isinstance(body, dict):
+        raise ValidationError("Request JSON payload must be an object")
+    return body
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _save_upload(file_storage) -> tuple[str | None, str | None, dict | None]:
     if not file_storage or not file_storage.filename:
         return None, None, None
-    orig = secure_filename(file_storage.filename)
-    if not _allowed_file(orig):
-        raise ValueError(f"Unsupported file extension. Allowed: {', '.join(sorted(Config.ALLOWED_EXTENSIONS))}")
-    ext = orig.rsplit(".", 1)[1].lower()
+    orig, ext = validate_upload_content(file_storage, Config.ALLOWED_EXTENSIONS)
     unique_name = f"{uuid.uuid4().hex}_{orig}"
-    dest = Path(Config.UPLOAD_DIR) / unique_name
+    upload_root = Path(Config.UPLOAD_DIR)
+    upload_root.mkdir(parents=True, exist_ok=True)
+    dest = upload_root / unique_name
     file_storage.save(str(dest))
     analysis = None
     if ext in {"png", "jpg", "jpeg", "webp"}:
@@ -78,13 +200,60 @@ def _save_upload(file_storage) -> tuple[str | None, str | None, dict | None]:
     return unique_name, ext, analysis
 
 
+def _serialize_user(u: User) -> dict:
+    return {
+        "id": u.id,
+        "email": u.email,
+        "full_name": u.full_name,
+        "role": u.role,
+        "department_id": u.department_id,
+        "preferred_language": u.preferred_language,
+    }
+
+
+def _get_ward_dept_maps(db) -> tuple[dict[int, Ward], dict[int, Department]]:
+    ward_map = {w.id: w for w in db.query(Ward).all()}
+    dept_map = {d.id: d for d in db.query(Department).all()}
+    return ward_map, dept_map
+
+
+def _get_embedding_candidates(db, limit: int = 350) -> list[dict]:
+    recent = (
+        db.query(
+            Complaint.id,
+            Complaint.tracking_code,
+            Complaint.title,
+            Complaint.category,
+            Complaint.ward_id,
+            Complaint.status,
+            Complaint.embedding_json,
+            Complaint.created_at,
+        )
+        .filter(Complaint.embedding_json.isnot(None))
+        .order_by(Complaint.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "tracking_code": r.tracking_code,
+            "title": r.title,
+            "category": r.category,
+            "ward_id": r.ward_id,
+            "status": r.status,
+            "embedding_json": r.embedding_json,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in recent
+    ]
+
+
 def _serialize_complaint(c: Complaint, ward_map: dict, dept_map: dict, include_embedding: bool = False) -> dict:
     w = ward_map.get(c.ward_id)
     d = dept_map.get(c.department_id)
     now = datetime.now(timezone.utc)
-    deadline = c.sla_deadline
-    if deadline.tzinfo is None:
-        deadline = deadline.replace(tzinfo=timezone.utc)
+    deadline = ensure_utc(c.sla_deadline)
     remaining_hours = round((deadline - now).total_seconds() / 3600.0, 1)
 
     data = {
@@ -145,43 +314,43 @@ def _serialize_complaint(c: Complaint, ward_map: dict, dept_map: dict, include_e
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    db = SessionLocal()
-    try:
-        cnt = db.query(func.count(Complaint.id)).scalar() or 0
-        return jsonify({"status": "ok", "database": "postgresql", "complaints_count": cnt})
-    except Exception as exc:
-        return jsonify({"status": "error", "detail": str(exc)}), 500
-    finally:
-        db.close()
+    with _db_session() as db:
+        try:
+            cnt = db.query(func.count(Complaint.id)).scalar() or 0
+            return jsonify({"status": "ok", "database": engine.dialect.name, "complaints_count": cnt})
+        except Exception:
+            app.logger.exception("Health check database query failed")
+            return jsonify({"status": "error", "detail": "Database connection unavailable"}), 500
 
 
 @app.route("/api/uploads/<path:filename>", methods=["GET"])
 def serve_upload(filename):
-    return send_from_directory(Config.UPLOAD_DIR, filename)
+    upload_root = Path(Config.UPLOAD_DIR)
+    resolved = safe_resolve_child(upload_root, filename)
+    if not resolved or not resolved.is_file():
+        return jsonify({"error": "File not found"}), 404
+    rel = str(resolved.relative_to(upload_root.resolve())).replace("\\", "/")
+    return send_from_directory(upload_root.resolve(), rel)
 
 
 # ---------------- AUTH ----------------
 @app.route("/api/auth/register", methods=["POST"])
 def register():
-    data = request.get_json(silent=True) or {}
-    email = (data.get("email") or "").strip().lower()
-    password = data.get("password") or ""
-    full_name = (data.get("full_name") or "").strip()
-    phone = (data.get("phone") or "").strip()
-    lang = data.get("preferred_language") or "en"
+    data = _json_body()
+    email = validate_email(data.get("email"))
+    password = require_str(data.get("password"), "password", min_len=6, max_len=128, strip=False)
+    full_name = require_str(data.get("full_name"), "full_name", min_len=2, max_len=120)
+    phone = validate_phone(data.get("phone"))
+    lang = optional_str(data.get("preferred_language"), "preferred_language", max_len=16, default="en") or "en"
+    if lang not in SUPPORTED_LANGUAGES:
+        raise ValidationError(f"Unsupported language. Allowed: {', '.join(sorted(SUPPORTED_LANGUAGES))}")
 
-    if not email or not password or not full_name:
-        return jsonify({"error": "email, password, and full_name are required"}), 400
-    if len(password) < 6:
-        return jsonify({"error": "Password must be at least 6 characters"}), 400
-
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         if db.query(User).filter(User.email == email).first():
             return jsonify({"error": "Email already registered"}), 409
         user = User(
             email=email,
-            phone=phone or None,
+            phone=phone,
             full_name=full_name,
             role="citizen",
             password_hash=hash_password(password),
@@ -192,79 +361,43 @@ def register():
         log_audit(db, "USER_REGISTERED", "user", str(user.id), {"email": email}, user=user)
         db.commit()
         token = create_access_token(user)
-        return jsonify(
-            {
-                "access_token": token,
-                "user": {
-                    "id": user.id,
-                    "email": user.email,
-                    "full_name": user.full_name,
-                    "role": user.role,
-                    "department_id": user.department_id,
-                    "preferred_language": user.preferred_language,
-                },
-            }
-        ), 201
-    finally:
-        db.close()
+        return jsonify({"access_token": token, "user": _serialize_user(user)}), 201
 
 
 @app.route("/api/auth/login", methods=["POST"])
 def login():
-    data = request.get_json(silent=True) or {}
-    email = (data.get("email") or "").strip().lower()
-    password = data.get("password") or ""
-    if not email or not password:
-        return jsonify({"error": "email and password are required"}), 400
+    data = _json_body()
+    email = validate_email(data.get("email"))
+    password = require_str(data.get("password"), "password", min_len=1, max_len=128, strip=False)
+    client_ip = request.remote_addr or "127.0.0.1"
 
-    db = SessionLocal()
-    try:
+    if _is_login_throttled(client_ip, email):
+        return jsonify({"error": "Too many failed login attempts. Please try again later."}), 429
+
+    with _db_session() as db:
         user = db.query(User).filter(User.email == email).first()
         if not user or not verify_password(password, user.password_hash):
+            _record_login_failure(client_ip, email)
             return jsonify({"error": "Invalid credentials"}), 401
         if not user.is_active:
             return jsonify({"error": "Account deactivated"}), 403
+        _clear_login_failures(client_ip, email)
         token = create_access_token(user)
         log_audit(db, "USER_LOGIN", "user", str(user.id), {"role": user.role}, user=user)
         db.commit()
-        return jsonify(
-            {
-                "access_token": token,
-                "user": {
-                    "id": user.id,
-                    "email": user.email,
-                    "full_name": user.full_name,
-                    "role": user.role,
-                    "department_id": user.department_id,
-                    "preferred_language": user.preferred_language,
-                },
-            }
-        )
-    finally:
-        db.close()
+        return jsonify({"access_token": token, "user": _serialize_user(user)})
 
 
 @app.route("/api/auth/me", methods=["GET"])
 @require_auth()
 def auth_me():
-    u = g.current_user
-    return jsonify(
-        {
-            "id": u.id,
-            "email": u.email,
-            "full_name": u.full_name,
-            "role": u.role,
-            "department_id": u.department_id,
-            "preferred_language": u.preferred_language,
-        }
-    )
+    return jsonify(_serialize_user(g.current_user))
 
 
 # ---------------- META ----------------
 @app.route("/api/meta", methods=["GET"])
 def get_meta():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         wards = db.query(Ward).order_by(Ward.id).all()
         depts = db.query(Department).order_by(Department.id).all()
         return jsonify(
@@ -300,70 +433,36 @@ def get_meta():
                 "data_disclosure": "Seeded records are a synthetic CPGRAMS-style dataset for demonstration and do not represent official government statistics.",
             }
         )
-    finally:
-        db.close()
 
 
 # ---------------- LIVE AI PREVIEW (CLASSIFY + SEMANTIC DUPLICATE) ----------------
 @app.route("/api/ai/preview", methods=["POST"])
 def ai_preview():
-    data = request.get_json(silent=True) or {}
-    title = (data.get("title") or "").strip()
-    description = (data.get("description") or "").strip()
-    ward_id = data.get("ward_id")
+    data = _json_body()
+    title = optional_str(data.get("title"), "title", max_len=240)
+    description = optional_str(data.get("description"), "description", max_len=5000)
+    ward_id = parse_int(data.get("ward_id"), "ward_id", min_val=1)
     if not title and not description:
-        return jsonify({"error": "Provide title or description for AI preview"}), 400
+        raise ValidationError("Provide title or description for AI preview")
 
     cls_res = classifier_service.predict(title, description)
 
-    db = SessionLocal()
-    try:
-        recent = (
-            db.query(
-                Complaint.id,
-                Complaint.tracking_code,
-                Complaint.title,
-                Complaint.category,
-                Complaint.ward_id,
-                Complaint.status,
-                Complaint.embedding_json,
-                Complaint.created_at,
-            )
-            .filter(Complaint.embedding_json.isnot(None))
-            .order_by(Complaint.created_at.desc())
-            .limit(350)
-            .all()
-        )
-        candidates = [
-            {
-                "id": r.id,
-                "tracking_code": r.tracking_code,
-                "title": r.title,
-                "category": r.category,
-                "ward_id": r.ward_id,
-                "status": r.status,
-                "embedding_json": r.embedding_json,
-                "created_at": r.created_at.isoformat(),
-            }
-            for r in recent
-        ]
+    with _db_session() as db:
+        candidates = _get_embedding_candidates(db, limit=350)
         dup_res = find_similar_complaints(
             f"{title}. {description}",
             candidates,
             threshold=0.68,
             top_k=5,
-            ward_id=int(ward_id) if ward_id else None,
+            ward_id=ward_id,
         )
         return jsonify({"classification": cls_res, "duplicate_detection": dup_res})
-    finally:
-        db.close()
 
 
 # ---------------- COMPLAINTS ----------------
 @app.route("/api/complaints", methods=["GET"])
 def list_complaints():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         user = get_current_user_optional(db)
         q = db.query(Complaint)
 
@@ -373,39 +472,40 @@ def list_complaints():
         department_id = request.args.get("department_id")
         cluster_id = request.args.get("cluster_id")
         priority = request.args.get("priority")
-        search = (request.args.get("search") or "").strip()
+        search = optional_str(request.args.get("search"), "search", max_len=120)
         mine = request.args.get("mine") == "true"
-        limit = min(200, int(request.args.get("limit", "60")))
-        offset = int(request.args.get("offset", "0"))
+        limit = parse_int(request.args.get("limit"), "limit", min_val=1, max_val=200, default=60)
+        offset = parse_int(request.args.get("offset"), "offset", min_val=0, default=0)
 
-        if mine and user:
+        if mine:
+            if not user:
+                return jsonify({"error": "Authentication required for personal complaints"}), 401
             q = q.filter(Complaint.citizen_id == user.id)
         if status and status != "All":
             q = q.filter(Complaint.status == status)
         if category and category != "All":
             q = q.filter(Complaint.category == category)
         if ward_id and ward_id != "All":
-            q = q.filter(Complaint.ward_id == int(ward_id))
+            q = q.filter(Complaint.ward_id == parse_int(ward_id, "ward_id", min_val=1))
         if department_id and department_id != "All":
-            q = q.filter(Complaint.department_id == int(department_id))
+            q = q.filter(Complaint.department_id == parse_int(department_id, "department_id", min_val=1))
         if cluster_id:
-            q = q.filter(Complaint.cluster_id == int(cluster_id))
+            q = q.filter(Complaint.cluster_id == parse_int(cluster_id, "cluster_id", min_val=1))
         if priority and priority != "All":
             q = q.filter(Complaint.ai_priority == priority)
         if search:
-            like = f"%{search}%"
+            like = f"%{_escape_like(search)}%"
             q = q.filter(
-                (Complaint.tracking_code.ilike(like))
-                | (Complaint.title.ilike(like))
-                | (Complaint.description.ilike(like))
-                | (Complaint.location_text.ilike(like))
+                (Complaint.tracking_code.ilike(like, escape="\\"))
+                | (Complaint.title.ilike(like, escape="\\"))
+                | (Complaint.description.ilike(like, escape="\\"))
+                | (Complaint.location_text.ilike(like, escape="\\"))
             )
 
         total = q.count()
         items = q.order_by(Complaint.created_at.desc()).offset(offset).limit(limit).all()
 
-        ward_map = {w.id: w for w in db.query(Ward).all()}
-        dept_map = {d.id: d for d in db.query(Department).all()}
+        ward_map, dept_map = _get_ward_dept_maps(db)
 
         return jsonify(
             {
@@ -413,14 +513,13 @@ def list_complaints():
                 "items": [_serialize_complaint(c, ward_map, dept_map) for c in items],
             }
         )
-    finally:
-        db.close()
 
 
 @app.route("/api/complaints/<ident>", methods=["GET"])
 def get_complaint(ident):
-    db = SessionLocal()
-    try:
+    if len(ident) > 64:
+        raise ValidationError("Invalid complaint identifier")
+    with _db_session() as db:
         if ident.isdigit():
             c = db.get(Complaint, int(ident))
         else:
@@ -428,8 +527,7 @@ def get_complaint(ident):
         if not c:
             return jsonify({"error": "Complaint not found"}), 404
 
-        ward_map = {w.id: w for w in db.query(Ward).all()}
-        dept_map = {d.id: d for d in db.query(Department).all()}
+        ward_map, dept_map = _get_ward_dept_maps(db)
         payload = _serialize_complaint(c, ward_map, dept_map)
         payload["feedbacks"] = [
             {
@@ -454,100 +552,84 @@ def get_complaint(ident):
                     "complaint_count": cl.complaint_count,
                 }
         return jsonify(payload)
-    finally:
-        db.close()
+
+
+def _extract_complaint_fields():
+    if request.content_type and "multipart/form-data" in request.content_type:
+        src = request.form
+        is_anon_raw = src.get("is_anonymous", "false")
+        is_anonymous = str(is_anon_raw).lower() == "true"
+        upload_file = request.files.get("attachment")
+    else:
+        src = _json_body()
+        is_anon_raw = src.get("is_anonymous", False)
+        if not isinstance(is_anon_raw, bool):
+            is_anonymous = str(is_anon_raw).lower() == "true"
+        else:
+            is_anonymous = is_anon_raw
+        upload_file = None
+
+    title = require_str(src.get("title"), "title", min_len=4, max_len=240)
+    description = require_str(src.get("description"), "description", min_len=8, max_len=5000)
+    ward_id = parse_int(src.get("ward_id"), "ward_id", min_val=1, default=1)
+    location_text = optional_str(src.get("location_text"), "location_text", max_len=240)
+    language = optional_str(src.get("language"), "language", max_len=16, default="en") or "en"
+    if language not in SUPPORTED_LANGUAGES:
+        raise ValidationError(f"Unsupported language. Allowed: {', '.join(sorted(SUPPORTED_LANGUAGES))}")
+    user_category = optional_str(src.get("category"), "category", max_len=80)
+    if user_category and user_category not in CATEGORIES:
+        raise ValidationError("Invalid complaint category selected")
+
+    return {
+        "title": title,
+        "description": description,
+        "ward_id": ward_id,
+        "location_text": location_text,
+        "language": language,
+        "is_anonymous": is_anonymous,
+        "user_category": user_category,
+        "lat_raw": src.get("latitude"),
+        "lng_raw": src.get("longitude"),
+        "upload_file": upload_file,
+    }
 
 
 @app.route("/api/complaints", methods=["POST"])
 def create_complaint():
-    db = SessionLocal()
-    try:
+    fields = _extract_complaint_fields()
+
+    with _db_session() as db:
         user = get_current_user_optional(db)
-        if request.content_type and "multipart/form-data" in request.content_type:
-            form = request.form
-            title = (form.get("title") or "").strip()
-            description = (form.get("description") or "").strip()
-            ward_id = int(form.get("ward_id") or 1)
-            location_text = (form.get("location_text") or "").strip()
-            language = (form.get("language") or "en").strip()
-            is_anonymous = str(form.get("is_anonymous", "false")).lower() == "true"
-            user_category = (form.get("category") or "").strip()
-            lat = form.get("latitude")
-            lng = form.get("longitude")
-            upload_file = request.files.get("attachment")
-        else:
-            body = request.get_json(silent=True) or {}
-            title = (body.get("title") or "").strip()
-            description = (body.get("description") or "").strip()
-            ward_id = int(body.get("ward_id") or 1)
-            location_text = (body.get("location_text") or "").strip()
-            language = (body.get("language") or "en").strip()
-            is_anonymous = bool(body.get("is_anonymous", False))
-            user_category = (body.get("category") or "").strip()
-            lat = body.get("latitude")
-            lng = body.get("longitude")
-            upload_file = None
-
-        if len(title) < 4 or len(description) < 8:
-            return jsonify({"error": "Title (min 4 chars) and detailed description (min 8 chars) are required"}), 400
-
-        ward = db.get(Ward, ward_id)
+        ward = db.get(Ward, fields["ward_id"])
         if not ward:
             return jsonify({"error": "Invalid ward selected"}), 400
+
+        latitude, longitude = validate_coordinates(
+            fields["lat_raw"], fields["lng_raw"], ward.latitude, ward.longitude
+        )
 
         attachment_path = None
         attachment_type = None
         image_analysis = None
-        if upload_file and upload_file.filename:
-            try:
-                attachment_path, attachment_type, image_analysis = _save_upload(upload_file)
-            except ValueError as ve:
-                return jsonify({"error": str(ve)}), 400
+        if fields["upload_file"] and fields["upload_file"].filename:
+            attachment_path, attachment_type, image_analysis = _save_upload(fields["upload_file"])
 
         # 1. Real AI Classification & Priority
-        cls_res = classifier_service.predict(title, description)
-        final_category = user_category if user_category in CATEGORIES else cls_res["category"]
+        cls_res = classifier_service.predict(fields["title"], fields["description"])
+        final_category = fields["user_category"] or cls_res["category"]
         dept = db.query(Department).filter(Department.category == final_category).first()
         if not dept:
             dept = db.query(Department).first()
 
         # 2. Real SentenceTransformer Embedding & Semantic Duplicate Detection
-        full_text = f"{title}. {description}"
+        full_text = f"{fields['title']}. {fields['description']}"
         emb = encode_text(full_text)
-        recent = (
-            db.query(
-                Complaint.id,
-                Complaint.tracking_code,
-                Complaint.title,
-                Complaint.category,
-                Complaint.ward_id,
-                Complaint.status,
-                Complaint.embedding_json,
-                Complaint.created_at,
-            )
-            .filter(Complaint.embedding_json.isnot(None))
-            .order_by(Complaint.created_at.desc())
-            .limit(350)
-            .all()
-        )
-        candidates = [
-            {
-                "id": r.id,
-                "tracking_code": r.tracking_code,
-                "title": r.title,
-                "category": r.category,
-                "ward_id": r.ward_id,
-                "status": r.status,
-                "embedding_json": r.embedding_json,
-                "created_at": r.created_at.isoformat(),
-            }
-            for r in recent
-        ]
+        candidates = _get_embedding_candidates(db, limit=350)
         dup_res = find_similar_complaints(full_text, candidates, threshold=0.72, top_k=3, ward_id=ward.id)
         top_match = dup_res["matches"][0] if dup_res["matches"] else None
 
         # 3. Non-accusatory anomaly check (velocity / near-duplicate phrasing without rejecting citizen)
-        reporter_seed = f"user:{user.id}" if (user and not is_anonymous) else f"ip:{request.remote_addr}"
+        reporter_seed = f"user:{user.id}" if (user and not fields["is_anonymous"]) else f"ip:{request.remote_addr}"
         reporter_hash = hashlib.sha256(reporter_seed.encode()).hexdigest()[:16]
         ten_mins_ago = datetime.now(timezone.utc) - timedelta(minutes=10)
         burst_count = (
@@ -577,20 +659,19 @@ def create_complaint():
         if cls_res["priority"] == "Critical":
             sla_hours = max(12, sla_hours // 2)
 
-        # Assign a unique placeholder before flush, then bind tracking_code to the committed primary key.
         sev_map = {"Critical": 5, "High": 4, "Medium": 3, "Low": 2}
         comp = Complaint(
             tracking_code=f"TMP-{uuid.uuid4().hex[:12]}",
-            title=title,
-            description=description,
-            language=language,
-            citizen_id=None if is_anonymous else (user.id if user else None),
-            is_anonymous=is_anonymous,
+            title=fields["title"],
+            description=fields["description"],
+            language=fields["language"],
+            citizen_id=None if fields["is_anonymous"] else (user.id if user else None),
+            is_anonymous=fields["is_anonymous"],
             reporter_hash=reporter_hash,
             ward_id=ward.id,
-            location_text=location_text or ward.name,
-            latitude=float(lat) if lat else ward.latitude,
-            longitude=float(lng) if lng else ward.longitude,
+            location_text=fields["location_text"] or ward.name,
+            latitude=latitude,
+            longitude=longitude,
             category=final_category,
             ai_predicted_category=cls_res["category"],
             ai_category_confidence=cls_res["category_confidence"],
@@ -627,7 +708,7 @@ def create_complaint():
                 role_target="department",
                 complaint_id=comp.id,
                 title=f"New {cls_res['priority']} Grievance: {tracking_code}",
-                message=f"{final_category} in {ward.name}: {title}",
+                message=f"{final_category} in {ward.name}: {fields['title']}",
                 level="warning" if cls_res["priority"] in {"Critical", "High"} else "info",
             )
         )
@@ -639,7 +720,7 @@ def create_complaint():
             {
                 "category": final_category,
                 "ai_priority": cls_res["priority"],
-                "is_anonymous": is_anonymous,
+                "is_anonymous": fields["is_anonymous"],
                 "anomaly_flag": anomaly_flag,
             },
             user=user,
@@ -655,8 +736,6 @@ def create_complaint():
                 "duplicate_detection": dup_res,
             }
         ), 201
-    finally:
-        db.close()
 
 
 @app.route("/api/complaints/<int:cid>/status", methods=["PATCH"])
@@ -673,24 +752,22 @@ def update_complaint_status(cid):
 
     if request.content_type and "multipart/form-data" in request.content_type:
         new_status = request.form.get("status")
-        resolution_notes = request.form.get("resolution_notes")
+        resolution_notes = optional_str(request.form.get("resolution_notes"), "resolution_notes", max_len=2000)
         ev_file = request.files.get("evidence")
     else:
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         new_status = body.get("status")
-        resolution_notes = body.get("resolution_notes")
+        resolution_notes = optional_str(body.get("resolution_notes"), "resolution_notes", max_len=2000)
         ev_file = None
 
-    allowed = {"Submitted", "Assigned", "In Progress", "Resolved", "Escalated"}
-    if new_status not in allowed:
-        return jsonify({"error": f"Invalid status. Allowed: {', '.join(sorted(allowed))}"}), 400
+    if new_status not in _ALLOWED_COMPLAINT_STATUSES:
+        return jsonify(
+            {"error": f"Invalid status. Allowed: {', '.join(sorted(_ALLOWED_COMPLAINT_STATUSES))}"}
+        ), 400
 
     if ev_file and ev_file.filename:
-        try:
-            ev_path, _, _ = _save_upload(ev_file)
-            c.resolution_evidence_path = ev_path
-        except ValueError as ve:
-            return jsonify({"error": str(ve)}), 400
+        ev_path, _, _ = _save_upload(ev_file)
+        c.resolution_evidence_path = ev_path
 
     now = datetime.now(timezone.utc)
     c.status = new_status
@@ -721,22 +798,32 @@ def update_complaint_status(cid):
     )
     db.commit()
 
-    ward_map = {w.id: w for w in db.query(Ward).all()}
-    dept_map = {d.id: d for d in db.query(Department).all()}
+    ward_map, dept_map = _get_ward_dept_maps(db)
     return jsonify(_serialize_complaint(c, ward_map, dept_map))
 
 
 @app.route("/api/complaints/<int:cid>/confirm", methods=["POST"])
 def confirm_community_issue(cid):
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         user = get_current_user_optional(db)
         c = db.get(Complaint, cid)
         if not c:
             return jsonify({"error": "Complaint not found"}), 404
-        body = request.get_json(silent=True) or {}
-        token = body.get("session_token") or (f"user-{user.id}" if user else f"anon-{request.remote_addr}")
-        note = (body.get("note") or "Confirmed issue affects nearby residents").strip()
+        body = _json_body()
+        if user:
+            token = f"user-{user.id}"
+        else:
+            raw_token = optional_str(body.get("session_token"), "session_token", max_len=64)
+            token = raw_token or f"anon-{request.remote_addr or 'unknown'}"[:64]
+        note = (
+            optional_str(
+                body.get("note"),
+                "note",
+                max_len=240,
+                default="Confirmed issue affects nearby residents",
+            )
+            or "Confirmed issue affects nearby residents"
+        )
 
         existing = (
             db.query(CommunityConfirmation)
@@ -751,13 +838,25 @@ def confirm_community_issue(cid):
                 }
             )
 
-        db.add(CommunityConfirmation(complaint_id=cid, user_id=user.id if user else None, session_token=token, note=note))
+        db.add(
+            CommunityConfirmation(
+                complaint_id=cid,
+                user_id=user.id if user else None,
+                session_token=token,
+                note=note,
+            )
+        )
         c.community_confirmations_count += 1
-        log_audit(db, "COMMUNITY_CONFIRMATION", "complaint", c.tracking_code, {"count": c.community_confirmations_count}, user=user)
+        log_audit(
+            db,
+            "COMMUNITY_CONFIRMATION",
+            "complaint",
+            c.tracking_code,
+            {"count": c.community_confirmations_count},
+            user=user,
+        )
         db.commit()
         return jsonify({"community_confirmations_count": c.community_confirmations_count})
-    finally:
-        db.close()
 
 
 @app.route("/api/complaints/<int:cid>/verify", methods=["POST"])
@@ -769,18 +868,28 @@ def verify_or_reopen_complaint(cid):
     if not c:
         return jsonify({"error": "Complaint not found"}), 404
 
-    body = request.get_json(silent=True) or {}
+    if user.role == "citizen" and c.citizen_id != user.id:
+        return jsonify({"error": "Forbidden: you can only verify or reopen your own complaints"}), 403
+
+    body = _json_body()
     verified = body.get("verified")
-    reason = (body.get("reopen_reason") or "").strip()
+    if not isinstance(verified, bool):
+        raise ValidationError("verified must be a boolean (true or false)")
+
+    reason = optional_str(body.get("reopen_reason"), "reopen_reason", max_len=1000)
 
     now = datetime.now(timezone.utc)
-    if verified is True:
+    if verified:
+        if c.status != "Resolved":
+            return jsonify({"error": "Only complaints in Resolved status can be verified closed"}), 400
         c.citizen_verified = True
         c.status = "Verified Closed"
         action_name = "CITIZEN_VERIFIED_CLOSED"
     else:
-        if not reason:
-            return jsonify({"error": "Please provide a reason for reopening the complaint"}), 400
+        if c.status not in {"Resolved", "Verified Closed"}:
+            return jsonify({"error": "Only resolved or closed complaints can be reopened"}), 400
+        if len(reason) < 3:
+            return jsonify({"error": "Please provide a reason for reopening the complaint (min 3 chars)"}), 400
         c.citizen_verified = False
         c.status = "Reopened"
         c.reopen_reason = reason
@@ -802,23 +911,20 @@ def verify_or_reopen_complaint(cid):
     log_audit(db, action_name, "complaint", c.tracking_code, {"reason": reason}, user=user)
     db.commit()
 
-    ward_map = {w.id: w for w in db.query(Ward).all()}
-    dept_map = {d.id: d for d in db.query(Department).all()}
+    ward_map, dept_map = _get_ward_dept_maps(db)
     return jsonify(_serialize_complaint(c, ward_map, dept_map))
 
 
 @app.route("/api/complaints/<int:cid>/feedback", methods=["POST"])
 def submit_feedback(cid):
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         user = get_current_user_optional(db)
         c = db.get(Complaint, cid)
         if not c:
             return jsonify({"error": "Complaint not found"}), 404
-        body = request.get_json(silent=True) or {}
-        rating = int(body.get("rating") or 5)
-        rating = max(1, min(5, rating))
-        comment = (body.get("comment") or "").strip()
+        body = _json_body()
+        rating = parse_int(body.get("rating"), "rating", min_val=1, max_val=5, default=5)
+        comment = optional_str(body.get("comment"), "comment", max_len=2000)
 
         sent = analyze_feedback_sentiment(comment, rating)
         fb = ComplaintFeedback(
@@ -840,15 +946,12 @@ def submit_feedback(cid):
                 "sentiment": sent,
             }
         ), 201
-    finally:
-        db.close()
 
 
 # ---------------- ROOT-CAUSE CLUSTERS & PREDICTION ----------------
 @app.route("/api/clusters", methods=["GET"])
 def list_clusters():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         clusters = db.query(RootCauseCluster).order_by(RootCauseCluster.complaint_count.desc()).all()
         wards = {w.id: w for w in db.query(Ward).all()}
         depts = {d.id: d for d in db.query(Department).all()}
@@ -900,8 +1003,6 @@ def list_clusters():
                 }
             )
         return jsonify({"items": items})
-    finally:
-        db.close()
 
 
 @app.route("/api/clusters/recompute", methods=["POST"])
@@ -910,8 +1011,6 @@ def recompute_clusters():
     db = g.db
     user = g.current_user
     now = datetime.now(timezone.utc)
-    cutoff_30 = now - timedelta(days=30)
-    cutoff_7 = now - timedelta(days=7)
 
     wards = {w.id: w.name for w in db.query(Ward).all()}
     all_comps = db.query(Complaint).filter(Complaint.embedding_json.isnot(None)).all()
@@ -933,48 +1032,33 @@ def recompute_clusters():
 
     discovered = discover_clusters_from_complaints(recs, min_cluster_size=6)
     comp_map = {c.id: c for c in all_comps}
+    completed_pairs = {
+        (row.ward_id, row.category)
+        for row in db.query(PreventiveAction.ward_id, PreventiveAction.category)
+        .filter(PreventiveAction.status == "Completed")
+        .all()
+    }
 
-    # Update or create clusters by (ward_id, category)
     updated_count = 0
-    for idx, cl_data in enumerate(discovered, start=1):
+    matched_cluster_ids: set[int] = set()
+    for cl_data in discovered:
         member_objs = [comp_map[cid] for cid in cl_data["complaint_ids"]]
-        c30 = sum(1 for m in member_objs if m.created_at.replace(tzinfo=timezone.utc) >= cutoff_30)
-        c7 = sum(1 for m in member_objs if m.created_at.replace(tzinfo=timezone.utc) >= cutoff_7)
-        breach_ratio = sum(1 for m in member_objs if m.sla_breached) / max(1, len(member_objs))
-        reopen_ratio = sum(1 for m in member_objs if m.reopened_count > 0) / max(1, len(member_objs))
-        comm_avg = sum(m.community_confirmations_count for m in member_objs) / max(1, len(member_objs))
-
-        done_prev = (
-            db.query(PreventiveAction)
-            .filter(
-                PreventiveAction.ward_id == cl_data["ward_id"],
-                PreventiveAction.category == cl_data["category"],
-                PreventiveAction.status == "Completed",
-            )
-            .count()
-            > 0
+        done_prev = (cl_data["ward_id"], cl_data["category"]) in completed_pairs
+        pred = recurrence_predictor.predict_for_members(
+            member_objs,
+            avg_severity=cl_data["supporting_evidence"]["avg_severity"],
+            has_completed_prevention=done_prev,
+            now=now,
         )
 
-        pred = recurrence_predictor.predict_cluster_risk(
-            {
-                "complaints_30d": c30 or len(member_objs),
-                "complaints_7d": c7,
-                "avg_severity": cl_data["supporting_evidence"]["avg_severity"],
-                "sla_breach_ratio": breach_ratio,
-                "reopened_ratio": reopen_ratio,
-                "has_completed_prevention": 1 if done_prev else 0,
-                "community_confirmations_avg": comm_avg,
-            }
+        candidates_q = db.query(RootCauseCluster).filter(
+            RootCauseCluster.ward_id == cl_data["ward_id"],
+            RootCauseCluster.category == cl_data["category"],
         )
+        if matched_cluster_ids:
+            candidates_q = candidates_q.filter(RootCauseCluster.id.notin_(matched_cluster_ids))
+        existing = candidates_q.first()
 
-        existing = (
-            db.query(RootCauseCluster)
-            .filter(
-                RootCauseCluster.ward_id == cl_data["ward_id"],
-                RootCauseCluster.category == cl_data["category"],
-            )
-            .first()
-        )
         if existing:
             existing.title = cl_data["title"]
             existing.probable_root_cause = cl_data["probable_root_cause"]
@@ -986,9 +1070,8 @@ def recompute_clusters():
             existing.updated_at = now
             target_cl = existing
         else:
-            max_cl = (db.query(func.max(RootCauseCluster.id)).scalar() or 0) + 1
             target_cl = RootCauseCluster(
-                cluster_code=f"RC-{max_cl:03d}",
+                cluster_code=f"TMP-{uuid.uuid4().hex[:10]}",
                 title=cl_data["title"],
                 category=cl_data["category"],
                 ward_id=cl_data["ward_id"],
@@ -1004,7 +1087,9 @@ def recompute_clusters():
             )
             db.add(target_cl)
             db.flush()
+            target_cl.cluster_code = f"RC-{target_cl.id:03d}"
 
+        matched_cluster_ids.add(target_cl.id)
         for m in member_objs:
             m.cluster_id = target_cl.id
             m.is_repeat_cluster_member = True
@@ -1017,9 +1102,7 @@ def recompute_clusters():
 
 # ---------------- PREVENTIVE ACTIONS & PREVENTION KPI ----------------
 def _compute_action_30d_kpi(db, action: PreventiveAction) -> dict:
-    ref_end = action.completed_at or datetime.now(timezone.utc)
-    if ref_end.tzinfo is None:
-        ref_end = ref_end.replace(tzinfo=timezone.utc)
+    ref_end = ensure_utc(action.completed_at or datetime.now(timezone.utc))
 
     if action.baseline_start and action.baseline_end and action.post_start and action.post_end:
         b_start, b_end = action.baseline_start, action.baseline_end
@@ -1060,8 +1143,7 @@ def _compute_action_30d_kpi(db, action: PreventiveAction) -> dict:
 
 @app.route("/api/actions", methods=["GET"])
 def list_actions():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         actions = db.query(PreventiveAction).order_by(PreventiveAction.id).all()
         wards = {w.id: w.name for w in db.query(Ward).all()}
         depts = {d.id: d.name for d in db.query(Department).all()}
@@ -1091,8 +1173,6 @@ def list_actions():
                 }
             )
         return jsonify({"items": res})
-    finally:
-        db.close()
 
 
 @app.route("/api/actions", methods=["POST"])
@@ -1100,32 +1180,52 @@ def list_actions():
 def create_action():
     db = g.db
     user = g.current_user
-    body = request.get_json(silent=True) or {}
-    title = (body.get("title") or "").strip()
-    description = (body.get("description") or "").strip()
-    category = body.get("category") or "Water Supply"
-    ward_id = body.get("ward_id")
-    cluster_id = body.get("cluster_id")
-    department_id = body.get("department_id") or user.department_id
+    body = _json_body()
+    title = require_str(body.get("title"), "title", min_len=3, max_len=220)
+    description = require_str(body.get("description"), "description", min_len=5, max_len=3000)
+    category = optional_str(body.get("category"), "category", max_len=80, default="Water Supply") or "Water Supply"
+    if category not in CATEGORIES:
+        raise ValidationError("Invalid preventive action category")
+
+    ward_id = parse_int(body.get("ward_id"), "ward_id", min_val=1)
+    if ward_id is not None and not db.get(Ward, ward_id):
+        return jsonify({"error": "Invalid ward_id"}), 400
+
+    cluster_id = parse_int(body.get("cluster_id"), "cluster_id", min_val=1)
+    if cluster_id is not None and not db.get(RootCauseCluster, cluster_id):
+        return jsonify({"error": "Invalid cluster_id"}), 400
+
+    department_id = parse_int(body.get("department_id"), "department_id", min_val=1) or user.department_id
     if not department_id:
         dept = db.query(Department).filter(Department.category == category).first()
         department_id = dept.id if dept else 1
+    if user.role == "department" and user.department_id and department_id != user.department_id:
+        return jsonify({"error": "Cannot propose preventive actions for another department"}), 403
+    if not db.get(Department, department_id):
+        return jsonify({"error": "Invalid department_id"}), 400
 
-    if not title or not description:
-        return jsonify({"error": "title and description are required"}), 400
+    action_type = (
+        optional_str(body.get("action_type"), "action_type", max_len=64, default="Preventive Engineering")
+        or "Preventive Engineering"
+    )
+    estimated_cost = parse_int(
+        body.get("estimated_cost_inr"),
+        "estimated_cost_inr",
+        min_val=0,
+        max_val=1_000_000_000,
+        default=300000,
+    )
 
-    next_id = (db.query(func.max(PreventiveAction.id)).scalar() or 0) + 1
-    code = f"PREV-2026-{next_id:03d}"
     act = PreventiveAction(
-        action_code=code,
-        cluster_id=int(cluster_id) if cluster_id else None,
-        department_id=int(department_id),
-        ward_id=int(ward_id) if ward_id else None,
+        action_code=f"TMP-{uuid.uuid4().hex[:10]}",
+        cluster_id=cluster_id,
+        department_id=department_id,
+        ward_id=ward_id,
         category=category,
         title=title,
         description=description,
-        action_type=body.get("action_type") or "Preventive Engineering",
-        estimated_cost_inr=int(body.get("estimated_cost_inr") or 300000),
+        action_type=action_type,
+        estimated_cost_inr=estimated_cost,
         status="Approved" if user.role == "admin" else "Proposed",
         proposed_by_id=user.id,
         approved_by_id=user.id if user.role == "admin" else None,
@@ -1133,7 +1233,9 @@ def create_action():
         is_synthetic=False,
     )
     db.add(act)
-    log_audit(db, "PREVENTIVE_ACTION_PROPOSED", "preventive_action", code, {"title": title}, user=user)
+    db.flush()
+    act.action_code = f"PREV-2026-{act.id:03d}"
+    log_audit(db, "PREVENTIVE_ACTION_PROPOSED", "preventive_action", act.action_code, {"title": title}, user=user)
     db.commit()
     return jsonify({"id": act.id, "action_code": act.action_code, "status": act.status}), 201
 
@@ -1147,12 +1249,19 @@ def decide_action(aid):
     if not act:
         return jsonify({"error": "Preventive action not found"}), 404
 
-    body = request.get_json(silent=True) or {}
-    decision = body.get("status")  # Approved, In Progress, Completed, Rejected
+    if user.role == "department" and user.department_id and act.department_id != user.department_id:
+        return jsonify({"error": "Cannot modify preventive actions owned by another department"}), 403
+
+    body = _json_body()
+    decision = body.get("status")
     if decision in {"Approved", "Rejected"} and user.role != "admin":
         return jsonify({"error": "Only Admin can approve or reject preventive actions"}), 403
     if decision not in {"Approved", "In Progress", "Completed", "Rejected"}:
         return jsonify({"error": "Invalid status"}), 400
+
+    allowed_next = _ACTION_TRANSITIONS.get(act.status, set())
+    if decision not in allowed_next:
+        return jsonify({"error": f"Invalid transition from {act.status} to {decision}"}), 400
 
     now = datetime.now(timezone.utc)
     act.status = decision
@@ -1187,21 +1296,21 @@ def decide_action(aid):
 # ---------------- ANALYTICS & HOTSPOTS ----------------
 @app.route("/api/analytics/overview", methods=["GET"])
 def analytics_overview():
-    db = SessionLocal()
-    try:
-        total = db.query(func.count(Complaint.id)).scalar() or 0
-        resolved = (
-            db.query(func.count(Complaint.id))
-            .filter(Complaint.status.in_(["Resolved", "Verified Closed"]))
-            .scalar()
-            or 0
-        )
+    with _db_session() as db:
+        summary_row = db.query(
+            func.count(Complaint.id).label("total"),
+            func.sum(case((Complaint.status.in_(_CLOSED_STATUSES), 1), else_=0)).label("resolved"),
+            func.sum(case((Complaint.sla_breached.is_(True), 1), else_=0)).label("breached"),
+            func.sum(case((Complaint.is_repeat_cluster_member.is_(True), 1), else_=0)).label("repeat_members"),
+            func.sum(case((Complaint.is_synthetic.is_(True), 1), else_=0)).label("synthetic_cnt"),
+        ).one()
+
+        total = int(summary_row.total or 0)
+        resolved = int(summary_row.resolved or 0)
         open_cnt = total - resolved
-        breached = db.query(func.count(Complaint.id)).filter(Complaint.sla_breached.is_(True)).scalar() or 0
-        repeat_members = (
-            db.query(func.count(Complaint.id)).filter(Complaint.is_repeat_cluster_member.is_(True)).scalar() or 0
-        )
-        synthetic_cnt = db.query(func.count(Complaint.id)).filter(Complaint.is_synthetic.is_(True)).scalar() or 0
+        breached = int(summary_row.breached or 0)
+        repeat_members = int(summary_row.repeat_members or 0)
+        synthetic_cnt = int(summary_row.synthetic_cnt or 0)
         live_cnt = total - synthetic_cnt
 
         # Category breakdown
@@ -1211,23 +1320,26 @@ def analytics_overview():
             .order_by(desc(func.count(Complaint.id)))
             .all()
         )
-        # Department performance
+
+        # Single-pass department performance aggregation
         depts = db.query(Department).all()
+        dept_stats = {
+            row.department_id: row
+            for row in db.query(
+                Complaint.department_id,
+                func.count(Complaint.id).label("total"),
+                func.sum(case((Complaint.status.in_(_CLOSED_STATUSES), 1), else_=0)).label("resolved"),
+                func.sum(case((Complaint.sla_breached.is_(True), 1), else_=0)).label("breached"),
+            )
+            .group_by(Complaint.department_id)
+            .all()
+        }
         dept_perf = []
         for d in depts:
-            d_total = db.query(func.count(Complaint.id)).filter(Complaint.department_id == d.id).scalar() or 0
-            d_res = (
-                db.query(func.count(Complaint.id))
-                .filter(Complaint.department_id == d.id, Complaint.status.in_(["Resolved", "Verified Closed"]))
-                .scalar()
-                or 0
-            )
-            d_breach = (
-                db.query(func.count(Complaint.id))
-                .filter(Complaint.department_id == d.id, Complaint.sla_breached.is_(True))
-                .scalar()
-                or 0
-            )
+            st = dept_stats.get(d.id)
+            d_total = int(st.total or 0) if st else 0
+            d_res = int(st.resolved or 0) if st else 0
+            d_breach = int(st.breached or 0) if st else 0
             dept_perf.append(
                 {
                     "department_id": d.id,
@@ -1243,15 +1355,19 @@ def analytics_overview():
 
         # Daily trend over last 60 days
         cutoff_60 = datetime.now(timezone.utc) - timedelta(days=60)
-        recent_dates = db.query(Complaint.created_at, Complaint.category).filter(Complaint.created_at >= cutoff_60).all()
-        daily_map = {}
-        for dt, _ in recent_dates:
+        recent_dates = db.query(Complaint.created_at).filter(Complaint.created_at >= cutoff_60).all()
+        daily_map: dict[str, int] = {}
+        for (dt,) in recent_dates:
             day_str = dt.strftime("%Y-%m-%d")
             daily_map[day_str] = daily_map.get(day_str, 0) + 1
         daily_trend = [{"date": k, "count": daily_map[k]} for k in sorted(daily_map.keys())]
 
         # Sentiment summary
-        sent_rows = db.query(ComplaintFeedback.sentiment_label, func.count(ComplaintFeedback.id)).group_by(ComplaintFeedback.sentiment_label).all()
+        sent_rows = (
+            db.query(ComplaintFeedback.sentiment_label, func.count(ComplaintFeedback.id))
+            .group_by(ComplaintFeedback.sentiment_label)
+            .all()
+        )
         sentiment_summary = {lbl: cnt for lbl, cnt in sent_rows}
 
         return jsonify(
@@ -1272,24 +1388,21 @@ def analytics_overview():
                 "data_disclosure": "Analytics computed directly from live PostgreSQL records (synthetic CPGRAMS-style baseline + live submissions).",
             }
         )
-    finally:
-        db.close()
 
 
 @app.route("/api/analytics/prevention-kpi", methods=["GET"])
 def prevention_kpi():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         ward_id = request.args.get("ward_id")
         category = request.args.get("category")
         action_id = request.args.get("action_id")
 
         if action_id:
-            act = db.get(PreventiveAction, int(action_id))
+            act = db.get(PreventiveAction, parse_int(action_id, "action_id", min_val=1))
         else:
             q = db.query(PreventiveAction).filter(PreventiveAction.status == "Completed")
             if ward_id and ward_id != "All":
-                q = q.filter(PreventiveAction.ward_id == int(ward_id))
+                q = q.filter(PreventiveAction.ward_id == parse_int(ward_id, "ward_id", min_val=1))
             if category and category != "All":
                 q = q.filter(PreventiveAction.category == category)
             act = q.order_by(PreventiveAction.id).first()
@@ -1314,14 +1427,11 @@ def prevention_kpi():
                 "methodology_note": "Observed reduction comparing equivalent 30-day periods under consistent category/ward filters; observed reduction does not prove sole causation.",
             }
         )
-    finally:
-        db.close()
 
 
 @app.route("/api/analytics/hotspots", methods=["GET"])
 def ward_hotspots():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         category = request.args.get("category")
         wards = db.query(Ward).order_by(Ward.id).all()
         clusters = db.query(RootCauseCluster).all()
@@ -1337,14 +1447,22 @@ def ward_hotspots():
                 }
             )
 
+        stats_q = db.query(
+            Complaint.ward_id,
+            func.count(Complaint.id).label("total"),
+            func.sum(case((Complaint.status.notin_(_CLOSED_STATUSES), 1), else_=0)).label("active"),
+            func.sum(case((Complaint.sla_breached.is_(True), 1), else_=0)).label("breached"),
+        )
+        if category and category != "All":
+            stats_q = stats_q.filter(Complaint.category == category)
+        ward_stats = {row.ward_id: row for row in stats_q.group_by(Complaint.ward_id).all()}
+
         items = []
         for w in wards:
-            q = db.query(Complaint).filter(Complaint.ward_id == w.id)
-            if category and category != "All":
-                q = q.filter(Complaint.category == category)
-            total = q.count()
-            active = q.filter(Complaint.status.notin_(["Resolved", "Verified Closed"])).count()
-            breached = q.filter(Complaint.sla_breached.is_(True)).count()
+            st = ward_stats.get(w.id)
+            total = int(st.total or 0) if st else 0
+            active = int(st.active or 0) if st else 0
+            breached = int(st.breached or 0) if st else 0
             items.append(
                 {
                     "ward_id": w.id,
@@ -1362,8 +1480,6 @@ def ward_hotspots():
                 }
             )
         return jsonify({"items": items})
-    finally:
-        db.close()
 
 
 # ---------------- SLA & NOTIFICATIONS ----------------
@@ -1381,7 +1497,10 @@ def list_notifications():
     user = g.current_user
     notifs = (
         db.query(Notification)
-        .filter((Notification.user_id == user.id) | (Notification.role_target == user.role))
+        .filter(
+            (Notification.user_id == user.id)
+            | ((Notification.user_id.is_(None)) & (Notification.role_target == user.role))
+        )
         .order_by(Notification.created_at.desc())
         .limit(30)
         .all()
@@ -1408,9 +1527,15 @@ def list_notifications():
 @require_auth()
 def mark_notification_read(nid):
     db = g.db
+    user = g.current_user
     n = db.get(Notification, nid)
     if not n:
         return jsonify({"error": "Not found"}), 404
+    owns_notification = (
+        n.user_id == user.id if n.user_id is not None else n.role_target == user.role
+    )
+    if user.role != "admin" and not owns_notification:
+        return jsonify({"error": "Forbidden: cannot modify another user's notification"}), 403
     n.is_read = True
     db.commit()
     return jsonify({"ok": True})
@@ -1450,14 +1575,35 @@ def admin_update_user(uid):
     target = db.get(User, uid)
     if not target:
         return jsonify({"error": "User not found"}), 404
-    body = request.get_json(silent=True) or {}
-    if "role" in body and body["role"] in {"citizen", "department", "admin"}:
-        target.role = body["role"]
+
+    body = _json_body()
+    changes = {}
+
+    if "role" in body:
+        role = body["role"]
+        if role not in {"citizen", "department", "admin"}:
+            raise ValidationError("role must be one of citizen, department, admin")
+        if target.id == g.current_user.id and role != "admin":
+            raise ValidationError("Administrators cannot demote their own active admin role")
+        target.role = role
+        changes["role"] = role
+
     if "department_id" in body:
-        target.department_id = body["department_id"]
+        dept_id = parse_int(body["department_id"], "department_id", min_val=1)
+        if dept_id is not None and not db.get(Department, dept_id):
+            return jsonify({"error": "Invalid department_id"}), 400
+        target.department_id = dept_id
+        changes["department_id"] = dept_id
+
     if "is_active" in body:
-        target.is_active = bool(body["is_active"])
-    log_audit(db, "ADMIN_USER_UPDATED", "user", str(target.id), body, user=g.current_user)
+        if not isinstance(body["is_active"], bool):
+            raise ValidationError("is_active must be a boolean")
+        if target.id == g.current_user.id and not body["is_active"]:
+            raise ValidationError("Administrators cannot deactivate their own account")
+        target.is_active = body["is_active"]
+        changes["is_active"] = body["is_active"]
+
+    log_audit(db, "ADMIN_USER_UPDATED", "user", str(target.id), changes, user=g.current_user)
     db.commit()
     return jsonify({"ok": True})
 
@@ -1492,8 +1638,7 @@ def admin_audit_logs():
 def admin_anomalies():
     db = g.db
     flagged = db.query(Complaint).filter(Complaint.anomaly_flag.is_(True)).order_by(Complaint.created_at.desc()).all()
-    ward_map = {w.id: w for w in db.query(Ward).all()}
-    dept_map = {d.id: d for d in db.query(Department).all()}
+    ward_map, dept_map = _get_ward_dept_maps(db)
     return jsonify(
         {
             "policy_note": "Anomaly flags highlight unusual submission velocity or near-duplicate phrasing for neutral human verification; citizens are never automatically accused or blocked.",
@@ -1505,61 +1650,55 @@ def admin_anomalies():
 # ---------------- INNOVATION LAYER (CLEARLY LABELLED SIMULATIONS + DB COPILOT) ----------------
 @app.route("/api/innovation/digital-twin", methods=["GET"])
 def innovation_digital_twin():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         return jsonify(build_digital_twin_state(db))
-    finally:
-        db.close()
 
 
 @app.route("/api/innovation/knowledge-graph", methods=["GET"])
 def innovation_knowledge_graph():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         return jsonify(build_knowledge_graph(db))
-    finally:
-        db.close()
 
 
 @app.route("/api/innovation/what-if", methods=["POST"])
 def innovation_what_if():
-    body = request.get_json(silent=True) or {}
-    db = SessionLocal()
-    try:
+    body = _json_body()
+    ward_id = parse_int(body.get("ward_id"), "ward_id", min_val=1)
+    cat_raw = optional_str(body.get("category"), "category", max_len=80)
+    category = cat_raw if (cat_raw and cat_raw != "All") else None
+    if category and category not in CATEGORIES:
+        raise ValidationError("Invalid category for simulation")
+    crew_boost_pct = parse_int(body.get("crew_boost_pct"), "crew_boost_pct", min_val=0, max_val=200, default=20)
+    budget_lakhs = parse_int(body.get("budget_lakhs"), "budget_lakhs", min_val=0, max_val=1000, default=5)
+    preventive_upgrade = body.get("preventive_upgrade", True)
+    if not isinstance(preventive_upgrade, bool):
+        raise ValidationError("preventive_upgrade must be a boolean")
+
+    with _db_session() as db:
         return jsonify(
             run_what_if_simulation(
                 db,
-                ward_id=int(body["ward_id"]) if body.get("ward_id") else None,
-                category=body.get("category") if body.get("category") != "All" else None,
-                crew_boost_pct=int(body.get("crew_boost_pct", 20)),
-                budget_lakhs=int(body.get("budget_lakhs", 5)),
-                preventive_upgrade=bool(body.get("preventive_upgrade", True)),
+                ward_id=ward_id,
+                category=category,
+                crew_boost_pct=crew_boost_pct,
+                budget_lakhs=budget_lakhs,
+                preventive_upgrade=preventive_upgrade,
             )
         )
-    finally:
-        db.close()
 
 
 @app.route("/api/innovation/predictive-maintenance", methods=["GET"])
 def innovation_predictive_maintenance():
-    db = SessionLocal()
-    try:
+    with _db_session() as db:
         return jsonify(build_predictive_maintenance_and_resources(db))
-    finally:
-        db.close()
 
 
 @app.route("/api/innovation/copilot", methods=["POST"])
 def innovation_copilot():
-    body = request.get_json(silent=True) or {}
-    question = (body.get("question") or "").strip()
-    if not question:
-        return jsonify({"error": "question is required"}), 400
-    db = SessionLocal()
-    try:
+    body = _json_body()
+    question = require_str(body.get("question"), "question", min_len=2, max_len=500)
+    with _db_session() as db:
         return jsonify(answer_copilot_query(db, question))
-    finally:
-        db.close()
 
 
 if __name__ == "__main__":

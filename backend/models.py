@@ -164,6 +164,7 @@ class Complaint(Base):
 
 
 Index("ix_complaints_cat_ward_created", Complaint.category, Complaint.ward_id, Complaint.created_at)
+Index("ix_complaints_status_sla", Complaint.status, Complaint.sla_deadline)
 
 
 class CommunityConfirmation(Base):

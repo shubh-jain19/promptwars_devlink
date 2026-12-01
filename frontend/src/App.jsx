@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, lazy, Suspense } from "react";
 import { TRANSLATIONS } from "./i18n";
 import { apiRequest, getToken, setToken } from "./api";
 import Navbar from "./components/Navbar";
 import CitizenPortal from "./components/CitizenPortal";
-import DepartmentPortal from "./components/DepartmentPortal";
-import AdminPortal from "./components/AdminPortal";
 import AuthModal from "./components/AuthModal";
+
+const DepartmentPortal = lazy(() => import("./components/DepartmentPortal"));
+const AdminPortal = lazy(() => import("./components/AdminPortal"));
 
 export default function App() {
   const [lang, setLang] = useState("en");
@@ -21,6 +22,7 @@ export default function App() {
   const [bootError, setBootError] = useState("");
 
   const t = TRANSLATIONS[lang] || TRANSLATIONS.en;
+  const visibleNotifications = user ? notifications : [];
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -54,13 +56,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!user) {
-      setNotifications([]);
-      return;
-    }
+    if (!user) return;
+    let cancelled = false;
     apiRequest("/notifications")
-      .then((res) => setNotifications(res.items || []))
+      .then((res) => {
+        if (!cancelled) setNotifications(res.items || []);
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [user, activePortal]);
 
   function handleAuthSuccess(loggedInUser) {
@@ -73,6 +78,8 @@ export default function App() {
   function handleLogout() {
     setToken("");
     setUser(null);
+    setNotifications([]);
+    setShowNotifs(false);
     setActivePortal("citizen");
   }
 
@@ -87,6 +94,13 @@ export default function App() {
 
   return (
     <div className={`min-h-screen bg-slate-50 ${lowBandwidth ? "low-bandwidth" : ""}`}>
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-indigo-700 focus:px-4 focus:py-2 focus:text-xs focus:font-bold focus:text-white focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
+
       <Navbar
         t={t}
         lang={lang}
@@ -99,15 +113,18 @@ export default function App() {
         lowBandwidth={lowBandwidth}
         setLowBandwidth={setLowBandwidth}
         isOnline={isOnline}
-        notifications={notifications}
+        notifications={visibleNotifications}
         showNotifs={showNotifs}
         setShowNotifs={setShowNotifs}
         onMarkRead={handleMarkRead}
       />
 
-      <main className="mx-auto max-w-7xl px-4 py-6">
+      <main id="main-content" tabIndex={-1} className="mx-auto max-w-7xl px-4 py-6 focus:outline-none">
         {bootError && (
-          <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+          <div
+            role="alert"
+            className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800"
+          >
             Backend connection warning: {bootError}. Ensure Flask API is running on port 5000.
           </div>
         )}
@@ -125,26 +142,42 @@ export default function App() {
         )}
 
         {activePortal === "department" && (
-          <DepartmentPortal
-            departments={meta.departments}
-            wards={meta.wards}
-            user={user}
-            onRequireAuth={() => setAuthOpen(true)}
-          />
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">
+                Loading Department Portal...
+              </div>
+            }
+          >
+            <DepartmentPortal
+              departments={meta.departments}
+              wards={meta.wards}
+              user={user}
+              onRequireAuth={() => setAuthOpen(true)}
+            />
+          </Suspense>
         )}
 
         {activePortal === "admin" && (
-          <AdminPortal
-            wards={meta.wards}
-            categories={meta.categories}
-            user={user}
-            lowBandwidth={lowBandwidth}
-            onRequireAuth={() => setAuthOpen(true)}
-          />
+          <Suspense
+            fallback={
+              <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">
+                Loading Admin Command Center...
+              </div>
+            }
+          >
+            <AdminPortal
+              wards={meta.wards}
+              categories={meta.categories}
+              user={user}
+              lowBandwidth={lowBandwidth}
+              onRequireAuth={() => setAuthOpen(true)}
+            />
+          </Suspense>
         )}
       </main>
 
-      <footer className="mt-10 border-t border-slate-200 bg-white px-4 py-4 text-center text-[11px] text-slate-500">
+      <footer className="mt-10 border-t border-slate-200 bg-white px-4 py-4 text-center text-xs text-slate-600">
         {t.syntheticNotice}
       </footer>
 

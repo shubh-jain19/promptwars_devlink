@@ -468,28 +468,16 @@ def seed_database(force: bool = False):
 
         clusters_created = []
         comp_by_id = {c.id: c for c in complaints_to_insert}
-        cutoff_30 = now - timedelta(days=30)
-        cutoff_7 = now - timedelta(days=7)
 
         for idx, cl_data in enumerate(discovered, start=1):
             member_recs = [comp_by_id[cid] for cid in cl_data["complaint_ids"]]
-            c30 = sum(1 for m in member_recs if m.created_at >= cutoff_30)
-            c7 = sum(1 for m in member_recs if m.created_at >= cutoff_7)
-            breach_ratio = sum(1 for m in member_recs if m.sla_breached) / max(1, len(member_recs))
-            reopen_ratio = sum(1 for m in member_recs if m.reopened_count > 0) / max(1, len(member_recs))
-            comm_avg = sum(m.community_confirmations_count for m in member_recs) / max(1, len(member_recs))
             is_w12_water = cl_data["ward_id"] == w12.id and cl_data["category"] == "Water Supply"
 
-            pred = recurrence_predictor.predict_cluster_risk(
-                {
-                    "complaints_30d": c30 or len(member_recs),
-                    "complaints_7d": c7,
-                    "avg_severity": cl_data["supporting_evidence"]["avg_severity"],
-                    "sla_breach_ratio": breach_ratio,
-                    "reopened_ratio": reopen_ratio,
-                    "has_completed_prevention": 1 if is_w12_water else 0,
-                    "community_confirmations_avg": comm_avg,
-                }
+            pred = recurrence_predictor.predict_for_members(
+                member_recs,
+                avg_severity=cl_data["supporting_evidence"]["avg_severity"],
+                has_completed_prevention=is_w12_water,
+                now=now,
             )
 
             cl = RootCauseCluster(

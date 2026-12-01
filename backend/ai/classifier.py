@@ -1,9 +1,7 @@
-import os
+import json
 import re
-import pickle
 from pathlib import Path
-from typing import Tuple, List
-import nltk
+from typing import List
 from nltk.stem import PorterStemmer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
@@ -156,22 +154,26 @@ def extract_nlp_keywords(text: str, max_keywords: int = 6) -> List[str]:
 
 
 class GrievanceClassifier:
+    """TF-IDF + LogisticRegression classifier persisted safely via JSON corpus cache."""
+
     def __init__(self):
         self.cache_dir = Path(Config.AI_CACHE_DIR)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.model_path = self.cache_dir / "classifier_pipeline.pkl"
+        self.corpus_path = self.cache_dir / "classifier_corpus.json"
         self.cat_pipeline: Pipeline | None = None
         self.pri_pipeline: Pipeline | None = None
         self._load_or_init()
 
     def _load_or_init(self):
-        if self.model_path.exists():
+        if self.corpus_path.exists():
             try:
-                with open(self.model_path, "rb") as f:
-                    data = pickle.load(f)
-                self.cat_pipeline = data["cat_pipeline"]
-                self.pri_pipeline = data["pri_pipeline"]
-                return
+                data = json.loads(self.corpus_path.read_text(encoding="utf-8"))
+                texts = data["texts"]
+                cats = data["categories"]
+                pris = data["priorities"]
+                if texts and len(texts) == len(cats) == len(pris):
+                    self.train(texts, cats, pris, save=False)
+                    return
             except Exception:
                 pass
         texts = [t for t, _, _ in BASE_TRAINING_CORPUS]
@@ -198,11 +200,8 @@ class GrievanceClassifier:
         self.pri_pipeline.fit(proc, priorities)
 
         if save:
-            with open(self.model_path, "wb") as f:
-                pickle.dump(
-                    {"cat_pipeline": self.cat_pipeline, "pri_pipeline": self.pri_pipeline},
-                    f,
-                )
+            payload = {"texts": list(texts), "categories": list(categories), "priorities": list(priorities)}
+            self.corpus_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
     def predict(self, title: str, description: str) -> dict:
         full_text = f"{title or ''} {description or ''}".strip()

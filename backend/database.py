@@ -7,13 +7,24 @@ class Base(DeclarativeBase):
     pass
 
 
-engine = create_engine(
-    Config.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=10,
-    max_overflow=20,
-    future=True,
-)
+def build_engine(database_url: str):
+    """Create SQLAlchemy engine with appropriate pooling for PostgreSQL or SQLite."""
+    if database_url.startswith("sqlite"):
+        return create_engine(
+            database_url,
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
+    return create_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_size=10,
+        max_overflow=20,
+        future=True,
+    )
+
+
+engine = build_engine(Config.DATABASE_URL)
 
 SessionLocal = scoped_session(
     sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)

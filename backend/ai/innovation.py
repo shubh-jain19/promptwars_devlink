@@ -1,7 +1,13 @@
 import re
-from typing import Dict, Any, List
-from sqlalchemy import func
+from typing import Dict, Any
+from sqlalchemy import func, case
 from models import Complaint, Ward, Department, RootCauseCluster, PreventiveAction
+
+_CLOSED_STATUSES = ("Resolved", "Verified Closed")
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def build_digital_twin_state(db) -> Dict[str, Any]:
@@ -9,30 +15,32 @@ def build_digital_twin_state(db) -> Dict[str, Any]:
     [SIMULATION] Ward-level virtual infrastructure twin driven by real PostgreSQL counts.
     """
     wards = db.query(Ward).order_by(Ward.id).all()
+    comp_stats = {
+        row.ward_id: row
+        for row in db.query(
+            Complaint.ward_id,
+            func.count(Complaint.id).label("total"),
+            func.sum(case((Complaint.status.notin_(_CLOSED_STATUSES), 1), else_=0)).label("open_cnt"),
+            func.sum(case((Complaint.sla_breached.is_(True), 1), else_=0)).label("breached"),
+        )
+        .group_by(Complaint.ward_id)
+        .all()
+    }
+    cluster_counts = {
+        row.ward_id: int(row.cnt or 0)
+        for row in db.query(RootCauseCluster.ward_id, func.count(RootCauseCluster.id).label("cnt"))
+        .group_by(RootCauseCluster.ward_id)
+        .all()
+    }
+
     nodes = []
     for w in wards:
-        total = db.query(func.count(Complaint.id)).filter(Complaint.ward_id == w.id).scalar() or 0
-        open_cnt = (
-            db.query(func.count(Complaint.id))
-            .filter(
-                Complaint.ward_id == w.id,
-                Complaint.status.notin_(["Resolved", "Verified Closed"]),
-            )
-            .scalar()
-            or 0
-        )
-        breached = (
-            db.query(func.count(Complaint.id))
-            .filter(Complaint.ward_id == w.id, Complaint.sla_breached.is_(True))
-            .scalar()
-            or 0
-        )
-        clusters = (
-            db.query(func.count(RootCauseCluster.id))
-            .filter(RootCauseCluster.ward_id == w.id)
-            .scalar()
-            or 0
-        )
+        st = comp_stats.get(w.id)
+        total = int(st.total or 0) if st else 0
+        open_cnt = int(st.open_cnt or 0) if st else 0
+        breached = int(st.breached or 0) if st else 0
+        clusters = cluster_counts.get(w.id, 0)
+
         stress_index = round(min(98.0, (open_cnt * 1.6) + (breached * 2.5) + (clusters * 8.0)), 1)
         health_score = round(max(12.0, 100.0 - stress_index), 1)
         nodes.append(
@@ -68,13 +76,18 @@ def build_knowledge_graph(db) -> Dict[str, Any]:
     depts = db.query(Department).all()
     clusters = db.query(RootCauseCluster).order_by(RootCauseCluster.complaint_count.desc()).limit(8).all()
     wards = {w.id: w for w in db.query(Ward).all()}
+    dept_counts = {
+        row.department_id: int(row.cnt or 0)
+        for row in db.query(Complaint.department_id, func.count(Complaint.id).label("cnt"))
+        .group_by(Complaint.department_id)
+        .all()
+    }
 
     nodes = []
     edges = []
 
     for d in depts:
-        cnt = db.query(func.count(Complaint.id)).filter(Complaint.department_id == d.id).scalar() or 0
-        nodes.append({"id": f"dept-{d.id}", "label": d.name, "type": "department", "weight": cnt})
+        nodes.append({"id": f"dept-{d.id}", "label": d.name, "type": "department", "weight": dept_counts.get(d.id, 0)})
 
     for cl in clusters:
         w_name = wards[cl.ward_id].name if cl.ward_id in wards else "Citywide"
@@ -129,7 +142,7 @@ def run_what_if_simulation(db, ward_id: int | None, category: str | None, crew_b
     if category:
         q = q.filter(Complaint.category == category)
     current_count = q.count()
-    open_count = q.filter(Complaint.status.notin_(["Resolved", "Verified Closed"])).count()
+    open_count = q.filter(Complaint.status.notin_(_CLOSED_STATUSES)).count()
 
     # Heuristic impact simulation (clearly flagged as simulated)
     upgrade_factor = 0.42 if preventive_upgrade else 0.12
@@ -172,6 +185,14 @@ def build_predictive_maintenance_and_resources(db) -> Dict[str, Any]:
     wards = {w.id: w.name for w in db.query(Ward).all()}
     depts = db.query(Department).all()
 
+    dept_open_rows = (
+        db.query(Complaint.department_id, func.count(Complaint.id).label("cnt"))
+        .filter(Complaint.status.notin_(_CLOSED_STATUSES))
+        .group_by(Complaint.department_id)
+        .all()
+    )
+    dept_open = {row.department_id: int(row.cnt or 0) for row in dept_open_rows}
+
     maintenance_alerts = []
     for cl in clusters:
         maintenance_alerts.append(
@@ -185,24 +206,10 @@ def build_predictive_maintenance_and_resources(db) -> Dict[str, Any]:
             }
         )
 
+    total_open = sum(dept_open.get(d.id, 0) for d in depts)
     allocations = []
-    total_open = 0
-    dept_open = {}
     for d in depts:
-        cnt = (
-            db.query(func.count(Complaint.id))
-            .filter(
-                Complaint.department_id == d.id,
-                Complaint.status.notin_(["Resolved", "Verified Closed"]),
-            )
-            .scalar()
-            or 0
-        )
-        dept_open[d.id] = cnt
-        total_open += cnt
-
-    for d in depts:
-        open_cnt = dept_open[d.id]
+        open_cnt = dept_open.get(d.id, 0)
         share = open_cnt / max(1, total_open)
         recommended_crews = max(2, round(share * 80))
         delta = recommended_crews - d.crew_capacity
@@ -232,14 +239,18 @@ def answer_copilot_query(db, question: str) -> Dict[str, Any]:
     """
     q_lower = (question or "").lower()
 
-    total_complaints = db.query(func.count(Complaint.id)).scalar() or 0
-    open_complaints = (
-        db.query(func.count(Complaint.id))
-        .filter(Complaint.status.notin_(["Resolved", "Verified Closed"]))
-        .scalar()
-        or 0
+    summary = (
+        db.query(
+            func.count(Complaint.id).label("total"),
+            func.sum(case((Complaint.status.notin_(_CLOSED_STATUSES), 1), else_=0)).label("open_cnt"),
+            func.sum(case((Complaint.sla_breached.is_(True), 1), else_=0)).label("breached"),
+        )
+        .one()
     )
-    breached_count = db.query(func.count(Complaint.id)).filter(Complaint.sla_breached.is_(True)).scalar() or 0
+    total_complaints = int(summary.total or 0)
+    open_complaints = int(summary.open_cnt or 0)
+    breached_count = int(summary.breached or 0)
+
     clusters = db.query(RootCauseCluster).order_by(RootCauseCluster.complaint_count.desc()).limit(5).all()
     actions = db.query(PreventiveAction).order_by(PreventiveAction.id).all()
     wards = {w.id: w for w in db.query(Ward).all()}
@@ -253,17 +264,17 @@ def answer_copilot_query(db, question: str) -> Dict[str, Any]:
             break
 
     if matched_ward:
-        w_total = db.query(func.count(Complaint.id)).filter(Complaint.ward_id == matched_ward.id).scalar() or 0
-        w_open = (
-            db.query(func.count(Complaint.id))
-            .filter(
-                Complaint.ward_id == matched_ward.id,
-                Complaint.status.notin_(["Resolved", "Verified Closed"]),
+        w_stats = (
+            db.query(
+                func.count(Complaint.id).label("total"),
+                func.sum(case((Complaint.status.notin_(_CLOSED_STATUSES), 1), else_=0)).label("open_cnt"),
             )
-            .scalar()
-            or 0
+            .filter(Complaint.ward_id == matched_ward.id)
+            .one()
         )
-        facts.append(f"{matched_ward.name} ({matched_ward.ward_code}) has {w_total} recorded complaints ({w_open} currently active).")
+        facts.append(
+            f"{matched_ward.name} ({matched_ward.ward_code}) has {int(w_stats.total or 0)} recorded complaints ({int(w_stats.open_cnt or 0)} currently active)."
+        )
 
     if any(k in q_lower for k in ["prevent", "kpi", "reduction", "100", "40", "60", "water", "ward 12", "success"]):
         for a in actions:
@@ -286,10 +297,10 @@ def answer_copilot_query(db, question: str) -> Dict[str, Any]:
     words = [w for w in re.findall(r"[a-zA-Z]{4,}", q_lower) if w not in {"what", "which", "where", "show", "tell", "about", "many", "complaints", "issues"}]
     cited_records = []
     if words:
-        term = f"%{words[0]}%"
+        term = f"%{_escape_like(words[0])}%"
         matches = (
             db.query(Complaint)
-            .filter((Complaint.title.ilike(term)) | (Complaint.description.ilike(term)))
+            .filter((Complaint.title.ilike(term, escape="\\")) | (Complaint.description.ilike(term, escape="\\")))
             .order_by(Complaint.created_at.desc())
             .limit(4)
             .all()

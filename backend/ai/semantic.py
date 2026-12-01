@@ -1,23 +1,37 @@
 import hashlib
-import math
+import os
 from typing import List, Tuple, Optional
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 
 _MODEL = None
+_MODEL_CHECKED = False
 _MODEL_NAME = "all-MiniLM-L6-v2"
 _USING_FALLBACK = False
 
 
 def _get_model():
-    global _MODEL, _USING_FALLBACK
-    if _MODEL is not None:
+    global _MODEL, _MODEL_CHECKED, _USING_FALLBACK
+    if _MODEL_CHECKED:
         return _MODEL
+    _MODEL_CHECKED = True
     try:
         from sentence_transformers import SentenceTransformer
 
-        _MODEL = SentenceTransformer(_MODEL_NAME)
-        _USING_FALLBACK = False
+        offline = (
+            os.getenv("FLASK_ENV", "").lower() == "test"
+            or os.getenv("HF_HUB_OFFLINE", "0") == "1"
+        )
+        try:
+            _MODEL = SentenceTransformer(_MODEL_NAME, local_files_only=True)
+            _USING_FALLBACK = False
+        except Exception:
+            if offline:
+                _MODEL = None
+                _USING_FALLBACK = True
+            else:
+                _MODEL = SentenceTransformer(_MODEL_NAME)
+                _USING_FALLBACK = False
     except Exception:
         _MODEL = None
         _USING_FALLBACK = True
@@ -65,8 +79,13 @@ def find_similar_complaints(
     'title', 'category', 'ward_id', 'status', 'embedding_json', 'created_at').
     """
     q_vec = np.array(encode_text(query_text), dtype=np.float32).reshape(1, -1)
+    q_dim = q_vec.shape[1]
 
-    valid = [c for c in candidate_records if c.get("embedding_json")]
+    valid = [
+        c
+        for c in candidate_records
+        if isinstance(c.get("embedding_json"), list) and len(c["embedding_json"]) == q_dim
+    ]
     if not valid:
         return {
             "matches": [],

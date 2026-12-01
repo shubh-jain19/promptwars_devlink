@@ -12,6 +12,15 @@ export function setToken(token) {
   }
 }
 
+export function resolveApiUrl(path) {
+  if (!path) return "";
+  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  if (path.startsWith("/api/") && API_BASE !== "/api") {
+    return `${API_BASE.replace(/\/$/, "")}${path.slice(4)}`;
+  }
+  return path;
+}
+
 export async function apiRequest(path, options = {}) {
   const token = getToken();
   const headers = { ...(options.headers || {}) };

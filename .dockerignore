@@ -5,9 +5,11 @@ backend/__pycache__
 backend/**/__pycache__
 backend/.env
 backend/uploads/*
+backend/ai_cache/*
 .postgres
 frontend/node_modules
 frontend/dist
 *.log
 *.pyc
 .pytest_cache
+backend/.pytest_tmp

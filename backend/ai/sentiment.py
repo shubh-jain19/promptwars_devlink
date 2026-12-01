@@ -1,7 +1,9 @@
+import os
 from typing import Dict
 import nltk
 
 _VADER = None
+_VADER_CHECKED = False
 
 POSITIVE_CUES = {
     "good", "great", "resolved", "fast", "quick", "clean", "working", "thank", "thanks",
@@ -14,21 +16,25 @@ NEGATIVE_CUES = {
 
 
 def _get_vader():
-    global _VADER
-    if _VADER is not None:
+    global _VADER, _VADER_CHECKED
+    if _VADER_CHECKED:
         return _VADER
+    _VADER_CHECKED = True
     try:
+        nltk.data.find("sentiment/vader_lexicon.zip")
         from nltk.sentiment import SentimentIntensityAnalyzer
         _VADER = SentimentIntensityAnalyzer()
         return _VADER
     except LookupError:
-        try:
-            nltk.download("vader_lexicon", quiet=True)
-            from nltk.sentiment import SentimentIntensityAnalyzer
-            _VADER = SentimentIntensityAnalyzer()
-            return _VADER
-        except Exception:
-            return None
+        if os.getenv("ALLOW_NLTK_DOWNLOAD", "0") == "1":
+            try:
+                nltk.download("vader_lexicon", quiet=True)
+                from nltk.sentiment import SentimentIntensityAnalyzer
+                _VADER = SentimentIntensityAnalyzer()
+                return _VADER
+            except Exception:
+                return None
+        return None
     except Exception:
         return None
 

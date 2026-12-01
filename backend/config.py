@@ -1,9 +1,21 @@
+import logging
 import os
 from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
+
+_DEFAULT_DEV_SECRET = "nivaran-ai-civic-dev-secret-key-2026-32ch"
+_DEFAULT_DEV_JWT = "nivaran-ai-jwt-dev-secret-key-2026-32ch"
+_INSECURE_PLACEHOLDERS = {
+    "change-this-government-grade-secret-key-in-production",
+    "change-this-jwt-secret-key-in-production",
+    "nivaran-ai-civic-secret-2026",
+    "nivaran-ai-jwt-secret-2026",
+    _DEFAULT_DEV_SECRET,
+    _DEFAULT_DEV_JWT,
+}
 
 
 def _normalize_db_url(url: str) -> str:
@@ -15,8 +27,10 @@ def _normalize_db_url(url: str) -> str:
 
 
 class Config:
-    SECRET_KEY = os.getenv("SECRET_KEY", "nivaran-ai-civic-secret-2026")
-    JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "nivaran-ai-jwt-secret-2026")
+    FLASK_ENV = os.getenv("FLASK_ENV", "development").lower()
+    TESTING = FLASK_ENV == "test"
+    SECRET_KEY = os.getenv("SECRET_KEY") or _DEFAULT_DEV_SECRET
+    JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY") or _DEFAULT_DEV_JWT
     DATABASE_URL = _normalize_db_url(
         os.getenv(
             "DATABASE_URL",
@@ -35,3 +49,10 @@ class Config:
         if origin.strip()
     ]
     PORT = int(os.getenv("PORT", "5000"))
+
+
+if Config.FLASK_ENV == "production":
+    if Config.SECRET_KEY in _INSECURE_PLACEHOLDERS or len(Config.SECRET_KEY) < 32:
+        logging.warning("Production warning: SECRET_KEY should be a unique 32+ character secret.")
+    if Config.JWT_SECRET_KEY in _INSECURE_PLACEHOLDERS or len(Config.JWT_SECRET_KEY) < 32:
+        logging.warning("Production warning: JWT_SECRET_KEY should be a unique 32+ character secret.")

@@ -1,9 +1,14 @@
-import pickle
-from pathlib import Path
-from typing import Dict, Any, List
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Any, Iterable
 import numpy as np
 from sklearn.ensemble import RandomForestClassifier
-from config import Config
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    """Normalize naive or offset-aware datetime to UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class RecurrencePredictor:
@@ -13,20 +18,11 @@ class RecurrencePredictor:
     """
 
     def __init__(self):
-        self.cache_dir = Path(Config.AI_CACHE_DIR)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.model_path = self.cache_dir / "recurrence_rf.pkl"
         self.model: RandomForestClassifier | None = None
-        self._load_or_init()
+        self._init_model()
 
-    def _load_or_init(self):
-        if self.model_path.exists():
-            try:
-                with open(self.model_path, "rb") as f:
-                    self.model = pickle.load(f)
-                return
-            except Exception:
-                pass
+    def _init_model(self):
+        # Deterministic training without pickle deserialization.
         # Feature schema:
         # [complaints_30d, complaints_7d, avg_severity, sla_breach_ratio, reopened_ratio, has_completed_prevention, community_confirmations_avg]
         rng = np.random.default_rng(42)
@@ -56,8 +52,6 @@ class RecurrencePredictor:
 
         self.model = RandomForestClassifier(n_estimators=120, max_depth=6, random_state=42)
         self.model.fit(np.array(X), np.array(y))
-        with open(self.model_path, "wb") as f:
-            pickle.dump(self.model, f)
 
     def predict_cluster_risk(self, features: Dict[str, float]) -> Dict[str, Any]:
         vec = np.array(
@@ -96,6 +90,38 @@ class RecurrencePredictor:
             "model_name": "Scikit-learn RandomForestClassifier",
             "disclaimer": "Statistical recurrence estimate derived from historical complaint velocity, SLA breaches, and reopen rates — not a confirmed future event.",
         }
+
+    def predict_for_members(
+        self,
+        member_records: Iterable[Any],
+        avg_severity: float,
+        has_completed_prevention: bool,
+        now: datetime | None = None,
+    ) -> Dict[str, Any]:
+        """Compute cluster-level features from complaint objects and predict recurrence risk."""
+        members = list(member_records)
+        ref_now = ensure_utc(now or datetime.now(timezone.utc))
+        cutoff_30 = ref_now - timedelta(days=30)
+        cutoff_7 = ref_now - timedelta(days=7)
+
+        count = max(1, len(members))
+        c30 = sum(1 for m in members if ensure_utc(m.created_at) >= cutoff_30)
+        c7 = sum(1 for m in members if ensure_utc(m.created_at) >= cutoff_7)
+        breach_ratio = sum(1 for m in members if m.sla_breached) / count
+        reopen_ratio = sum(1 for m in members if (m.reopened_count or 0) > 0) / count
+        comm_avg = sum((m.community_confirmations_count or 0) for m in members) / count
+
+        return self.predict_cluster_risk(
+            {
+                "complaints_30d": c30 or len(members),
+                "complaints_7d": c7,
+                "avg_severity": avg_severity,
+                "sla_breach_ratio": breach_ratio,
+                "reopened_ratio": reopen_ratio,
+                "has_completed_prevention": 1 if has_completed_prevention else 0,
+                "community_confirmations_avg": comm_avg,
+            }
+        )
 
 
 recurrence_predictor = RecurrencePredictor()

@@ -32,6 +32,13 @@ def infer_probable_root_cause(category: str, top_terms: List[str], ward_name: st
     return f"Recurring {category.lower()} infrastructure failure pattern detected in {ward_name} around: {', '.join(top_terms[:4])}"
 
 
+def _has_nonzero_norm(embedding: Any) -> bool:
+    if not isinstance(embedding, list) or not embedding:
+        return False
+    arr = np.asarray(embedding, dtype=np.float32)
+    return float(np.linalg.norm(arr)) > 1e-8
+
+
 def discover_clusters_from_complaints(complaints: List[dict], min_cluster_size: int = 4) -> List[Dict[str, Any]]:
     """
     Group recent/active complaints by (ward_id, category) and refine sub-clusters using
@@ -39,7 +46,7 @@ def discover_clusters_from_complaints(complaints: List[dict], min_cluster_size: 
     """
     grouped: Dict[tuple, List[dict]] = {}
     for c in complaints:
-        if not c.get("embedding_json"):
+        if not _has_nonzero_norm(c.get("embedding_json")):
             continue
         key = (c["ward_id"], c["category"])
         grouped.setdefault(key, []).append(c)

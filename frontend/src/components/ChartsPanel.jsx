@@ -54,7 +54,11 @@ export function PreventionComparisonChart({ kpi }) {
   };
 
   return (
-    <div className="h-52 w-full">
+    <div
+      className="h-52 w-full"
+      role="img"
+      aria-label={`Pre and post prevention bar chart for ${kpi.ward_name} ${kpi.category}: baseline ${kpi.baseline_repeat_count} vs post-action ${kpi.post_repeat_count} (${kpi.observed_reduction_pct}% reduction)`}
+    >
       <Bar data={data} options={options} />
     </div>
   );
@@ -90,7 +94,11 @@ export function TrendLineChart({ dailyTrend }) {
   };
 
   return (
-    <div className="h-56 w-full">
+    <div
+      className="h-56 w-full"
+      role="img"
+      aria-label={`60-day daily complaint volume trend chart across ${labels.length} active days`}
+    >
       <Line data={data} options={options} />
     </div>
   );
@@ -121,7 +129,11 @@ export function CategoryBarChart({ byCategory }) {
   };
 
   return (
-    <div className="h-56 w-full">
+    <div
+      className="h-56 w-full"
+      role="img"
+      aria-label={`Horizontal bar chart showing complaint volume across ${(byCategory || []).length} civic categories`}
+    >
       <Bar data={data} options={options} />
     </div>
   );

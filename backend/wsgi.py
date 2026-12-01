@@ -9,6 +9,7 @@ from flask import send_from_directory, abort
 from app import app
 from config import Config
 from database import init_db
+from validators import safe_resolve_child
 
 init_db()
 
@@ -26,9 +27,11 @@ def serve_frontend(path: str):
             "status": "ok",
             "note": "Build frontend (`npm --prefix frontend run build`) to serve UI from this server.",
         }
-    target = FRONTEND_DIST / path
-    if path and target.is_file():
-        return send_from_directory(FRONTEND_DIST, path)
+    if path:
+        target = safe_resolve_child(FRONTEND_DIST, path)
+        if target and target.is_file():
+            rel = str(target.relative_to(FRONTEND_DIST.resolve())).replace("\\", "/")
+            return send_from_directory(FRONTEND_DIST, rel)
     return send_from_directory(FRONTEND_DIST, "index.html")
 
 
