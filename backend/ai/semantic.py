@@ -44,7 +44,7 @@ def _fallback_hash_embedding(text: str, dim: int = 384) -> List[float]:
 def encode_texts(texts: List[str]) -> List[List[float]]:
     model = _get_model()
     if model is not None:
-        embeddings = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+        embeddings = model.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
         return [emb.tolist() for emb in embeddings]
     return [_fallback_hash_embedding(t) for t in texts]
 

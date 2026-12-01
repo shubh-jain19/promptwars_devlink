@@ -32,4 +32,4 @@ ENV FLASK_ENV=production
 ENV PORT=5000
 EXPOSE 5000
 
-CMD ["sh", "-c", "python -c 'from database import init_db; from seed import seed_database; init_db(); seed_database(force=False)' && gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --threads 4 --timeout 120 wsgi:app"]
+CMD ["sh", "-c", "python -c 'from urllib.parse import urlparse; from config import Config; from database import init_db; from seed import seed_database; u=urlparse(Config.DATABASE_URL); print(f\"Connecting DB host={u.hostname} port={u.port} db={u.path}\", flush=True); init_db(); seed_database(force=False)' && gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --threads 4 --timeout 120 wsgi:app"]
